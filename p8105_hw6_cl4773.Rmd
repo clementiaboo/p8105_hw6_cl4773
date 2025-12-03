@@ -1,0 +1,365 @@
+---
+title: "p8105_hw6_cl4773"
+author: "Clement Li"
+date: "2025-12-03"
+output: github_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(ggplot2)
+library(p8105.datasets)
+library(broom)
+library(modelr)
+data("weather_df")
+```
+
+#### Problem 1)
+
+##### The Washington Post has gathered data on homicides in 50 large U.S. cities and made the data available through a GitHub repository here. You can read their accompanying article here.
+
+```{r, include=FALSE}
+homo = read_csv(
+  "https://raw.githubusercontent.com/washingtonpost/data-homicides/master/homicide-data.csv"
+)
+```
+
+##### Create a city_state variable (e.g. “Baltimore, MD”), and a binary variable indicating whether the homicide is solved. Omit cities Dallas, TX; Phoenix, AZ; and Kansas City, MO – these don’t report victim race. Also omit Tulsa, AL – this is a data entry mistake. For this problem, limit your analysis those for whom victim_race is white or black. Be sure that victim_age is numeric.
+```{r, warning=FALSE}
+clean_homo = homo |>
+  mutate(
+    city_state  = paste(city, state, sep = ", "),
+    resolved    = as.integer(disposition == "Closed by arrest"),
+    victim_age  = as.numeric(victim_age)
+  ) |>
+  filter(
+    !city_state %in% c("Dallas, TX", "Phoenix, AZ", "Kansas City, MO", "Tulsa, AL"),
+    victim_race %in% c("White", "Black")
+  ) |>
+  drop_na(resolved, victim_age, victim_sex, victim_race)
+```
+
+##### For the city of Baltimore, MD, use the glm function to fit a logistic regression with resolved vs unresolved as the outcome and victim age, sex and race as predictors. Save the output of glm as an R object; apply the broom::tidy to this object; and obtain the estimate and confidence interval of the adjusted odds ratio for solving homicides comparing male victims to female victims keeping all other variables fixed.
+```{r}
+baltimore_fit = clean_homo |>
+  filter(city_state == "Baltimore, MD") |>
+  glm(
+    resolved ~ victim_age + victim_sex + victim_race,
+    data = _, family = binomial()
+  )
+
+baltimore_or = baltimore_fit |>
+  tidy(conf.int = TRUE, exponentiate = TRUE) |>
+  filter(term == "victim_sexMale") |>
+  select(term, estimate, conf.low, conf.high)
+
+baltimore_or
+```
+
+##### Now run glm for each of the cities in your dataset, and extract the adjusted odds ratio (and CI) for solving homicides comparing male victims to female victims. Do this within a “tidy” pipeline, making use of purrr::map, list columns, and unnest as necessary to create a dataframe with estimated ORs and CIs for each city.
+```{r, warning=FALSE}
+or_city <- clean_homo |>
+  group_by(city_state) |>
+  nest() |>
+  mutate(
+    fit = map(
+      data,
+      ~ glm(
+          resolved ~ victim_age + victim_sex + victim_race,
+          family = binomial(),
+          data = .x
+        )
+    ),
+    tidy_fit = map(
+      fit,
+      ~ broom::tidy(.x, conf.int = TRUE, exponentiate = TRUE)
+    )
+  ) |>
+  unnest(tidy_fit) |>
+  filter(term == "victim_sexMale") |>
+  transmute(
+    city_state,
+    or      = estimate,
+    or_low  = conf.low,
+    or_high = conf.high
+  ) |>
+  arrange(or)
+
+or_city
+```
+
+##### Create a plot that shows the estimated ORs and CIs for each city. Organize cities according to estimated OR, and comment on the plot.
+```{r}
+or_city |>
+  ggplot(aes(x = fct_reorder(city_state, or), y = or)) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  geom_errorbar(aes(ymin = or_low, ymax = or_high), width = 0) +
+  geom_point() +
+  coord_flip() +
+  labs(
+    x = "City",
+    y = "Adjusted odds ratio (male vs female victims)",
+    title = "Adjusted odds of homicide being solved: male vs female victims",
+    subtitle = "Estimates from logistic regression adjusted for victim age and race"
+  ) +
+  theme_minimal()
+```
+
+#### Problem 2
+
+##### We’ll focus on a simple linear regression with tmax as the response with tmin and prcp as the predictors, and are interested in the distribution of two quantities estimated from these data:
+
+- 𝑟̂ 2
+
+- 𝛽̂ 1/𝛽̂ 2
+
+```{r}
+bootstrap_weather <- weather_df |>
+  drop_na(tmax, tmin, prcp)
+```
+
+##### Use 5000 bootstrap samples and, for each bootstrap sample, produce estimates of these two quantities. Plot the distribution of your estimates, and describe these in words. Using the 5000 bootstrap estimates, identify the 2.5% and 97.5% quantiles to provide a 95% confidence interval for 𝑟̂ 2 and 𝛽̂ 1/𝛽̂ 2
+
+Note: broom::glance() is helpful for extracting 𝑟̂ 2 from a fitted regression, and broom::tidy() (with some additional wrangling) should help in computing 𝛽̂ 1/𝛽̂ 
+```{r}
+set.seed(67)
+boot_results <- tibble(boot_id = 1:5000) |>
+  mutate(
+    boot_data = map(
+      boot_id,
+      ~ sample_frac(bootstrap_weather, size = 1, replace = TRUE)
+    ),
+    fit = map(
+      boot_data,
+      ~ lm(tmax ~ tmin + prcp, data = .x)
+    ),
+    glanced = map(fit, broom::glance),
+    tidied  = map(fit, broom::tidy)
+  )
+
+# R^2 and beta 
+
+r2_df <- boot_results |>
+  unnest(glanced) |>
+  select(boot_id, r.squared)
+
+beta_ratio_df <- boot_results |>
+  unnest(tidied) |>
+  filter(term %in% c("tmin", "prcp")) |>
+  select(boot_id, term, estimate) |>
+  pivot_wider(
+    names_from  = term,
+    values_from = estimate
+  ) |>
+  mutate(beta_ratio = tmin / prcp) |>
+  select(boot_id, beta_ratio)
+
+boot_summaries <- r2_df |>
+  inner_join(beta_ratio_df, by = "boot_id")
+
+boot_summaries
+
+# 95% bootstrap CI
+
+boot_summaries |>
+  summarise(
+    r2_lower    = quantile(r.squared, 0.025),
+    r2_upper    = quantile(r.squared, 0.975),
+    ratio_lower = quantile(beta_ratio, 0.025),
+    ratio_upper = quantile(beta_ratio, 0.975)
+  )
+
+# bootstrap dist plot
+
+boot_summaries_long <- boot_summaries |>
+  pivot_longer(
+    cols      = c(r.squared, beta_ratio),
+    names_to  = "parameter",
+    values_to = "estimate"
+  )
+
+boot_summaries_long |>
+  ggplot(aes(x = estimate)) +
+  geom_histogram(bins = 40) +
+  facet_wrap(~ parameter, scales = "free") +
+  labs(
+    x = "Bootstrap estimate",
+    y = "Count",
+    title = "Bootstrap distributions for R^2 and β1/β2"
+  ) +
+  theme_minimal()
+```
+#### Problem 3
+
+##### In this problem, you will analyze data gathered to understand the effects of several variables on a child’s birthweight. Load and clean the data for regression analysis (i.e. use appropriate variable names, convert numeric to factor where appropriate, check for the presence of missing data, etc.).
+```{r}
+birthweight <- read_csv("birthweight.csv") |>
+  janitor::clean_names() |>
+  mutate(
+    babysex = factor(
+      babysex,
+      levels = c(1, 2),
+      labels = c("male", "female")
+    ),
+    frace = factor(
+      frace,
+      levels = 1:6,
+      labels = c(
+        "White", "Black", "Asian",
+        "Puerto Rican", "Other", "Unknown"
+      )
+    ),
+    mrace = factor(
+      mrace,
+      levels = 1:4,
+      labels = c("White", "Black", "Asian", "Puerto Rican")
+    ),
+    malform = factor(
+      malform,
+      levels = c(0, 1),
+      labels = c("absent", "present")
+    )
+  )
+```
+
+##### Propose a regression model for birthweight. This model may be based on a hypothesized structure for the factors that underly birthweight, on a data-driven model-building process, or a combination of the two. 
+```{r}
+birthweight_model <- birthweight |>
+  lm(
+    formula = bwt ~ gaweeks + babysex + momage + mrace + fincome +
+      ppbmi + wtgain + parity + pnumlbw + pnumsga +
+      smoken + malform,
+    data = _
+  )
+
+summary(birthweight_model)
+```
+
+##### Describe your modeling process and show a plot of model residuals against fitted values – use add_predictions and add_residuals in making this plot.
+
+I treated birthweight `bwt` as a continuous outcome and fit a multiple linear regression model. The predictors were chosen based on their relevance to fetal growth, including maternal demographics, maternal health indicators, pregnancy characteristics, and the baby’s sex and gestational age. I excluded variables such as head circumference `bhead`, length at birth `blength`, and delivery weight (delwt), since these are alternative measurements of size at birth and are strongly correlated with birthweight.
+
+I fit a model that included gestational age (`gaweeks`), baby’s sex (`babysex`), maternal age (`momage`), maternal race (`mrace`), family income (`fincome`), pre-pregnancy BMI (`ppbmi`), weight gain during pregnancy (`wtgain`), parity (`parity`), the number of previous low-birthweight infants (`pnumlbw`), the number of previous SGA infants (`pnumsga`), maternal smoking during pregnancy (`smoken`), and the presence of malformations (`malform`).
+
+```{r}
+birthweight |>
+  add_predictions(birthweight_model) |> 
+  add_residuals(birthweight_model) |>
+  ggplot(aes(pred, resid)) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    x = "Fitted values (predicted birthweight)",
+    y = "Residuals",
+    title = "Residuals vs. fitted values for birthweight model"
+  ) +
+  theme_minimal()
+```
+
+##### Compare your model to two others:
+
+- One using length at birth and gestational age as predictors (main effects only)
+```{r}
+length_gest_model <- lm(
+  bwt ~ blength + gaweeks,
+  data = birthweight
+)
+```
+
+- One using head circumference, length, sex, and all interactions (including the three-way interaction) between these
+```{r}
+head_circ_model <- lm(
+  bwt ~ bhead * blength * babysex,
+  data = birthweight
+)
+```
+
+##### Make this comparison in terms of the cross-validated prediction error; use crossv_mc and functions in purrr as appropriate.
+```{r}
+set.seed(67)
+
+# Create 100 Monte Carlo cross-validation splits
+cv_df <- crossv_mc(birthweight, n = 100)
+
+# Fit models and compute RMSE for each split
+cv_results <- cv_df |>
+  mutate(
+    # Proposed full model
+    mod_proposed = map(
+      train,
+      ~ lm(
+          bwt ~ gaweeks + babysex + momage + mrace + fincome +
+            ppbmi + wtgain + parity + pnumlbw + pnumsga +
+            smoken + malform,
+          data = .x
+        )
+    ),
+
+    # Length + gestational age model
+    length_gest_model = map(
+      train,
+      ~ lm(
+          bwt ~ blength + gaweeks,
+          data = .x
+        )
+    ),
+
+    # Head circumference × length × sex model
+    head_circ_model = map(
+      train,
+      ~ lm(
+          bwt ~ bhead * blength * babysex,
+          data = .x
+        )
+    ),
+
+    # RMSE calculations
+    rmse_proposed          = map2_dbl(mod_proposed,         test, ~ rmse(.x, .y)),
+    rmse_bl_ga             = map2_dbl(length_gest_model,            test, ~ rmse(.x, .y)),
+    rmse_head_length_sex   = map2_dbl(head_circ_model,  test, ~ rmse(.x, .y))
+  )
+```
+
+##### Clean RMSE to Plot later
+```{r}
+cv_rmse_long <- cv_results |>
+  select(starts_with("rmse_")) |>
+  pivot_longer(
+    cols      = everything(),
+    names_to  = "model",
+    values_to = "rmse"
+  ) |>
+  mutate(
+    model = recode(
+      model,
+      rmse_proposed         = "Proposed prenatal model",
+      rmse_bl_ga            = "Length + GA",
+      rmse_head_length_sex  = "Head × Length × Sex (full interactions)"
+    )
+  )
+
+# Plot cross-validated prediction error
+cv_rmse_long |>
+  ggplot(aes(x = model, y = rmse)) +
+  geom_boxplot() +
+  labs(
+    x     = NULL,
+    y     = "RMSE (cross-validated prediction error)",
+    title = "Cross-validated RMSE for three birthweight models"
+  ) +
+  theme_minimal()
+
+# Summarize RMSE by model
+cv_rmse_long |>
+  group_by(model) |>
+  summarise(
+    mean_rmse = mean(rmse),
+    sd_rmse   = sd(rmse),
+    .groups   = "drop"
+  )
+```
+Using 100 train–test splits, I calculated the test-set RMSE for each of the three models. Based on the boxplot, the head × length × sex interaction model consistently yields the lowest cross-validated RMSE, followed by the length + ga model, while the proposed prenatal model performs the worst in terms of prediction accuracy. The interaction model improves predictive performance substantially, reducing RMSE by roughly 139 grams relative to the prenatal model (a 33% decrease) and by about 44 grams relative to the simpler length + gestational age model.
+
+The other models are more predictive because head circumference and length are direct indicators of infant size at birth and are therefore extremely strongly associated with birthweight. Incorporating these measurements substantially increases the model’s ability to predict birthweight.
+
+My proposed model relies only on information available before delivery. While this makes it more useful for understanding how prenatal factors influence birthweight, it also means the model is less precise for predicting the actual birthweight. This limitation likely explains why it has a higher RMSE compared with models that include measurements taken at birth.
